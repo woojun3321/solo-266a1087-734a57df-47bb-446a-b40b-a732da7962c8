@@ -6,6 +6,7 @@ services:
       - "${SUPPLY_PORT:-8000}:8000"
     environment:
       SUPPLY_DB: /data/supply.db
+      SUPPLY_SPOOL_DIR: /data/spool
     volumes:
       - supply-data:/data
     restart: unless-stopped

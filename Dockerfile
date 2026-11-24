@@ -2,7 +2,8 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    SUPPLY_DB=/data/supply.db
+    SUPPLY_DB=/data/supply.db \
+    SUPPLY_SPOOL_DIR=/data/spool
 
 WORKDIR /srv
 
@@ -12,7 +13,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 
 RUN useradd --create-home --uid 10001 supply \
-    && mkdir -p /data \
+    && mkdir -p /data /data/spool \
     && chown -R supply:supply /data /srv
 USER supply
 

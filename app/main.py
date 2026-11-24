@@ -3,21 +3,38 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from contextlib import asynccontextmanager
 from typing import Iterator
 
-from fastapi import Depends, FastAPI, File, Form, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from . import packing, service
 from .db import connect, database_path, init_db
+from .downloads import DownloadFailed, DownloadManager, Subscription
 from .models import Health, Manifest, ManifestList, TicketLimitError
 
 CSV_MEDIA_TYPE = "text/csv; charset=utf-8"
 
+_downloads_lock = threading.Lock()
+
 
 def _open() -> sqlite3.Connection:
     return connect(database_path())
+
+
+def _downloads(request: Request) -> DownloadManager:
+    """Process-wide shared generation registry, created on first use."""
+    manager = getattr(request.app.state, "downloads", None)
+    if manager is not None:
+        return manager
+    with _downloads_lock:
+        manager = getattr(request.app.state, "downloads", None)
+        if manager is None:
+            manager = DownloadManager()
+            request.app.state.downloads = manager
+        return manager
 
 
 def get_db() -> Iterator[sqlite3.Connection]:
@@ -29,6 +46,23 @@ def get_db() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def _package_csv_factory(version: str, package_no: int):
+    """Return a generator that produces one package's CSV on its own connection.
+
+    Generation runs in a background thread shared by every overlapping
+    download, so it cannot borrow a request-scoped connection.
+    """
+
+    def generate() -> Iterator[str]:
+        conn = _open()
+        try:
+            yield from service.iter_package_csv(conn, version, package_no)
+        finally:
+            conn.close()
+
+    return generate
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     conn = _open()
@@ -36,7 +70,14 @@ async def lifespan(app: FastAPI):
         init_db(conn)
     finally:
         conn.close()
-    yield
+    app.state.downloads = DownloadManager()
+    try:
+        yield
+    finally:
+        manager = getattr(app.state, "downloads", None)
+        if manager is not None:
+            manager.shutdown()
+            app.state.downloads = None
 
 
 app = FastAPI(
@@ -187,31 +228,68 @@ def download_manifest_csv(
     responses={200: {"content": {CSV_MEDIA_TYPE: {}}}},
     tags=["download"],
 )
-def download_package(version: str, package_no: int) -> StreamingResponse:
-    """按版本号与包号逐行下载本包 CSV，只读本包的源记录。"""
+async def download_package(
+    version: str, package_no: int, request: Request
+) -> StreamingResponse:
+    """按版本号与包号逐行下载本包 CSV，只读本包的源记录。
+
+    同一进程内，同一版本、同一包的重叠下载共享一次两表连接与 CSV 生成：
+    首个请求边生成边接收，其余请求从头读取同一份结果。任一下载暂停或
+    断开都不影响其他下载。生成失败时，还没收到任何 CSV 字节的请求得到
+    错误响应；已经开始发送的下载直接中断。
+    """
+    # Resolve metadata first so an unknown version/package is a 404 before a
+    # shared generation is registered for it.
     conn = _open()
     try:
-        # Resolve metadata first so an unknown version/package is a 404
-        # instead of an error halfway through the stream.
         service.get_package_metadata(conn, version, package_no)
-    except BaseException:
+    finally:
         conn.close()
+
+    manager = _downloads(request)
+    try:
+        subscription = manager.acquire(
+            version, package_no, _package_csv_factory(version, package_no)
+        )
+    except DownloadFailed as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    try:
+        # Hold the status line until the CSV has actually started, so a
+        # generation failure that happens first can still be an error
+        # response rather than a truncated 200.
+        await subscription.wait_started()
+    except BaseException:
+        subscription.close()
         raise
-    return StreamingResponse(
-        _stream_package(conn, version, package_no),
+
+    return SharedCsvResponse(
+        subscription,
         media_type=CSV_MEDIA_TYPE,
         headers=_csv_headers(f"{version}-p{package_no}.csv"),
     )
 
 
-def _stream_package(
-    conn: sqlite3.Connection, version: str, package_no: int
-) -> Iterator[bytes]:
-    try:
-        for chunk in service.iter_package_csv(conn, version, package_no):
-            yield chunk.encode("utf-8")
-    finally:
-        conn.close()
+class SharedCsvResponse(StreamingResponse):
+    """Stream one subscription and always release it, even on disconnect."""
+
+    def __init__(self, subscription: Subscription, **kwargs) -> None:
+        super().__init__(subscription.iter_chunks(), **kwargs)
+        self._subscription = subscription
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._subscription.close()
+            close = getattr(self.body_iterator, "aclose", None)
+            if close is not None:
+                try:
+                    await close()
+                except BaseException:
+                    # The request was cancelled or the generator failed; the
+                    # subscription is already released above either way.
+                    pass
 
 
 def _csv_headers(filename: str) -> dict:
